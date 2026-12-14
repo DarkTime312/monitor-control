@@ -22,6 +22,8 @@ Notes:
 from __future__ import annotations
 
 import ctypes
+import logging
+import os
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -33,6 +35,7 @@ if sys.platform != "win32":
 
 from PySide6.QtCore import QObject, QSettings, Qt, Signal
 from PySide6.QtGui import QAction, QBrush, QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -124,6 +127,8 @@ _user32.EnumDisplayMonitors.argtypes = [
     wintypes.LPARAM,
 ]
 _user32.EnumDisplayMonitors.restype = wintypes.BOOL
+_user32.ShowWindow.argtypes = [wintypes.HANDLE, ctypes.c_int]
+_user32.ShowWindow.restype = wintypes.BOOL
 
 
 def _model_from_device_id(device_id: str) -> str:
@@ -477,6 +482,7 @@ class MainWindow(QWidget):
         self.tray.showMessage(APP_NAME, f"Monitor {slot}: {message}", QSystemTrayIcon.Warning, 4000)
 
     def append_log(self, text: str):
+        logging.info(text)
         self.log_view.appendPlainText(text)
 
     # ---- window behaviour: closing hides to tray
@@ -489,9 +495,50 @@ class MainWindow(QWidget):
                                   QSystemTrayIcon.Information, 3000)
 
 
+LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "monitor_tray.log")
+INSTANCE_KEY = "MonitorTray-single-instance"
+
+
+def setup_logging():
+    """Log to a file so errors are visible even under pythonw.exe (no console)."""
+    logging.basicConfig(
+        filename=LOG_PATH,
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+    # pythonw.exe has no stdout/stderr; make writes to them harmless
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w")
+    sys.excepthook = lambda t, v, tb: logging.critical("Uncaught exception", exc_info=(t, v, tb))
+    threading.excepthook = lambda a: logging.error(
+        "Thread exception", exc_info=(a.exc_type, a.exc_value, a.exc_traceback)
+    )
+
+
+def notify_running_instance() -> bool:
+    """If another instance is running, ask it to show its window. True if found."""
+    sock = QLocalSocket()
+    sock.connectToServer(INSTANCE_KEY)
+    if sock.waitForConnected(300):
+        sock.write(b"show")
+        sock.flush()
+        sock.waitForBytesWritten(300)
+        sock.disconnectFromServer()
+        return True
+    return False
+
+
 def main() -> int:
+    setup_logging()
+    logging.info("Starting %s", APP_NAME)
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+
+    if notify_running_instance():
+        logging.info("Already running; asked the existing instance to show its window")
+        return 0
 
     if keyboard is None:
         QMessageBox.critical(None, APP_NAME, "The 'keyboard' package is missing.\n\npip install keyboard")
@@ -503,6 +550,34 @@ def main() -> int:
     tray = QSystemTrayIcon(make_icon())
     tray.setToolTip(f"{APP_NAME}  (F7 / F8 / F9)")
     window = MainWindow(tray)
+
+    # Windows applies the launcher's STARTUPINFO show-flag (e.g. SW_HIDE from
+    # WScript.Shell.Run(..., 0)) to the FIRST ShowWindow call of the process and
+    # ignores its argument. Burn that first call on a harmless SW_HIDE so that
+    # the real window.show() calls afterwards behave normally.
+    try:
+        _user32.ShowWindow(int(window.winId()), 0)
+    except Exception:  # noqa: BLE001
+        logging.exception("Could not prime ShowWindow")
+
+    def show_window():
+        window.show()
+        window.setWindowState(window.windowState() & ~Qt.WindowMinimized)
+        window.raise_()
+        window.activateWindow()
+
+    # single-instance server: a second launch just opens this window
+    server = QLocalServer()
+    QLocalServer.removeServer(INSTANCE_KEY)
+    server.listen(INSTANCE_KEY)
+
+    def on_new_connection():
+        conn = server.nextPendingConnection()
+        if conn is not None:
+            conn.close()
+        show_window()
+
+    server.newConnection.connect(on_new_connection)
 
     listener = HotkeyListener()
     listener.pressed.connect(window.on_hotkey)  # queued: emitted from the keyboard thread
@@ -517,12 +592,13 @@ def main() -> int:
         menu.addAction(act)
     menu.addSeparator()
     act_show = QAction("Settings...", menu)
-    act_show.triggered.connect(lambda: (window.show(), window.raise_(), window.activateWindow()))
+    act_show.triggered.connect(show_window)
     menu.addAction(act_show)
 
     def quit_app():
         listener.stop()
         window.controller.shutdown()
+        server.close()
         tray.hide()
         app.quit()
 
@@ -531,13 +607,13 @@ def main() -> int:
     menu.addAction(act_quit)
     tray.setContextMenu(menu)
     tray.activated.connect(
-        lambda reason: act_show.trigger()
+        lambda reason: show_window()
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick) else None
     )
     tray.show()
 
     if "--hidden" not in sys.argv:
-        window.show()
+        show_window()
     return app.exec()
 
 
