@@ -38,6 +38,7 @@ from PySide6.QtGui import QAction, QBrush, QColor, QIcon, QPainter, QPen, QPixma
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFormLayout,
     QGroupBox,
@@ -70,6 +71,10 @@ SLOTS = {
 }
 # hotkey -> slots it controls
 HOTKEYS = {"f7": ["A"], "f8": ["B"], "f9": ["A", "B"]}
+# Keys that are swallowed (hidden from the focused app) only when that app's
+# executable matches. Keys not listed here are never swallowed.
+# Add e.g. "msedge.exe" to the set to cover Edge as well.
+BLOCK_RULES = {"f7": {"chrome.exe"}}
 
 OFF_MODES = [
     ("Soft off / standby (0x04)", "off_soft"),
@@ -129,6 +134,41 @@ _user32.EnumDisplayMonitors.argtypes = [
 _user32.EnumDisplayMonitors.restype = wintypes.BOOL
 _user32.ShowWindow.argtypes = [wintypes.HANDLE, ctypes.c_int]
 _user32.ShowWindow.restype = wintypes.BOOL
+
+
+_kernel32 = ctypes.WinDLL("kernel32")
+_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_kernel32.OpenProcess.restype = wintypes.HANDLE
+_kernel32.QueryFullProcessImageNameW.argtypes = [
+    wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+]
+_kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_user32.GetForegroundWindow.argtypes = []
+_user32.GetForegroundWindow.restype = wintypes.HANDLE
+_user32.GetWindowThreadProcessId.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+def foreground_process_name() -> str:
+    """Executable name (lower-case, e.g. 'chrome.exe') of the focused window, or ''."""
+    hwnd = _user32.GetForegroundWindow()
+    if not hwnd:
+        return ""
+    pid = wintypes.DWORD()
+    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(buf))
+        if _kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return os.path.basename(buf.value).lower()
+        return ""
+    finally:
+        _kernel32.CloseHandle(handle)
 
 
 def _model_from_device_id(device_id: str) -> str:
@@ -290,32 +330,63 @@ class Controller(QObject):
 # Global hotkeys (the `keyboard` library runs its own listener thread)
 # --------------------------------------------------------------------------- #
 class HotkeyListener(QObject):
+    """Global F7/F8/F9 (+Shift) listener.
+
+    Registered as a *blocking* hook, so the callback decides whether each key
+    event reaches other applications: returning True lets it through, returning
+    False swallows it. (It must return an explicit bool - None would swallow
+    every key on the keyboard.)
+
+    Which keys get swallowed, and in which apps, is controlled by BLOCK_RULES.
+    """
+
     pressed = Signal(str, bool)  # key name, shift held
 
     def __init__(self):
         super().__init__()
         self._down: set[str] = set()
+        self._swallowed: set[str] = set()  # keys whose current press we are hiding
+        self._shift = False
+        self.block_keys = True  # master switch for BLOCK_RULES
         self._hook = None
 
     def start(self):
-        self._hook = keyboard.hook(self._on_event)
+        self._hook = keyboard.hook(self._on_event, suppress=True)
 
     def stop(self):
         if self._hook is not None:
             keyboard.unhook(self._hook)
             self._hook = None
 
-    def _on_event(self, event):
-        name = (event.name or "").lower()
-        if name not in HOTKEYS:
-            return
-        if event.event_type == keyboard.KEY_UP:
+    def _should_block(self, name: str) -> bool:
+        apps = BLOCK_RULES.get(name)
+        return bool(apps) and foreground_process_name() in apps
+
+    def _on_event(self, event) -> bool:
+        # Runs inside the OS keyboard hook for EVERY key: keep it tiny and never raise.
+        try:
+            name = (event.name or "").lower()
+            is_down = event.event_type == keyboard.KEY_DOWN
+            if "shift" in name:
+                self._shift = is_down
+                return True
+            if name not in HOTKEYS:
+                return True
+            if is_down:
+                if name not in self._down:  # first press (not auto-repeat)
+                    self._down.add(name)
+                    # decide once per press, so down/repeat/up are treated consistently
+                    if self.block_keys and not self._shift and self._should_block(name):
+                        self._swallowed.add(name)
+                    self.pressed.emit(name, self._shift)
+                return name not in self._swallowed
             self._down.discard(name)
-            return
-        if name in self._down:  # ignore key auto-repeat
-            return
-        self._down.add(name)
-        self.pressed.emit(name, keyboard.is_pressed("shift"))
+            blocked = name in self._swallowed
+            self._swallowed.discard(name)
+            return not blocked
+        except Exception:  # noqa: BLE001
+            logging.exception("Hotkey callback failed")
+            return True
 
 
 # --------------------------------------------------------------------------- #
@@ -385,6 +456,10 @@ class MainWindow(QWidget):
         self.off_combo.setCurrentIndex(max(idx, 0))
         form.addRow("Power-off mode", self.off_combo)
         root.addWidget(box)
+        self.block_check = QCheckBox("Hide F7 from Chrome (stops its caret-browsing popup)")
+        self.block_check.setChecked(str(self.qs.value("block_keys", "true")).lower() == "true")
+        self.block_check.toggled.connect(self.save_settings)
+        root.addWidget(self.block_check)
         for w in (self.default_spin, self.low_spin):
             w.valueChanged.connect(self.save_settings)
         self.off_combo.currentIndexChanged.connect(self.save_settings)
@@ -439,6 +514,7 @@ class MainWindow(QWidget):
         self.qs.setValue("default", self.default_spin.value())
         self.qs.setValue("low", self.low_spin.value())
         self.qs.setValue("off_mode", self.off_combo.currentData())
+        self.qs.setValue("block_keys", self.block_check.isChecked())
 
     # ---- monitors
     def populate_monitors(self):
@@ -580,6 +656,8 @@ def main() -> int:
     server.newConnection.connect(on_new_connection)
 
     listener = HotkeyListener()
+    listener.block_keys = window.block_check.isChecked()
+    window.block_check.toggled.connect(lambda v: setattr(listener, 'block_keys', v))
     listener.pressed.connect(window.on_hotkey)  # queued: emitted from the keyboard thread
     listener.start()
 
